@@ -1,5 +1,6 @@
 mod btree;
 mod db;
+mod eval;
 mod pager;
 mod parser;
 mod record;
