@@ -66,14 +66,20 @@
 //! - `free_space() == cell_content_start - (12 + 2 * cell_count)`.
 //! - A failed insert ([`InsertError`]) leaves the page byte-for-byte unchanged.
 //!
+//! # Splitting
+//!
+//! A leaf never splits itself. When `insert` returns [`InsertError::Full`],
+//! the B+tree layer ([`super`]) reads the rows out, re-initializes this page
+//! with the left half, puts the right half in a new page, and links the two
+//! with `next_leaf`.
+//!
 //! # Not handled yet
 //!
 //! - **Deleting rows.** That will leave holes between cells, so it will need
 //!   a compaction step that repacks them (milestone 8).
-//! - **Splitting** a full page belongs to the B+tree layer (milestone 5).
-//!   `next_leaf` is already in the header so the format won't change then.
-//! - **Rows bigger than a page.** These just return [`InsertError::Full`],
-//!   even on an empty page.
+//! - **Rows bigger than a page.** These return [`InsertError::Full`] even on
+//!   an empty page. The tree caps rows at [`super::MAX_PAYLOAD`] so this
+//!   never happens in practice.
 
 use super::bytes::{read_i64, read_u16, read_u32, write_i64, write_u16, write_u32};
 use crate::pager::{PAGE_SIZE, Page};
