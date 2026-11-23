@@ -2,12 +2,13 @@
 //!
 //! # Storage
 //!
-//! Every table is a single leaf page (see [`crate::btree::leaf`]) holding its
-//! rows by rowid. Until B+tree splits exist, a table is full once that one
-//! page is full.
+//! Every table is a B+tree (see [`crate::btree`]) mapping rowid → encoded
+//! row, identified by its root page. Rowids are assigned automatically, one
+//! more than the table's current largest.
 //!
 //! **Page 0 is the catalog**, the list of tables, like SQLite's
-//! `sqlite_schema`. It is itself a leaf page whose rows are records of
+//! `sqlite_schema`. It is itself a B+tree rooted at page 0 whose rows are
+//! records of
 //!
 //! ```text
 //! (name TEXT, root_page INTEGER, sql TEXT)
@@ -22,7 +23,7 @@
 //! a successful `CREATE`/`INSERT` is on disk. There are no transactions yet:
 //! a crash in the middle of a flush can leave a half-written file.
 
-use crate::btree::leaf::{InsertError, Leaf, LeafMut};
+use crate::btree::{self, interior::INTERIOR_TYPE, leaf::LEAF_TYPE};
 use crate::pager::{Pager, Storage};
 use crate::parser::{
     self,
@@ -30,7 +31,7 @@ use crate::parser::{
 };
 use crate::record;
 
-/// Page number of the catalog.
+/// Root page of the catalog tree.
 const CATALOG_PAGE: usize = 0;
 
 /// A table as described by the catalog.
@@ -38,7 +39,7 @@ const CATALOG_PAGE: usize = 0;
 struct Table {
     name: String,
     columns: Vec<(String, Type)>,
-    /// Page holding the table's rows.
+    /// Root page of the table's B+tree.
     root: usize,
 }
 
@@ -66,7 +67,8 @@ impl<S: Storage> Database<S> {
     pub fn open(storage: S) -> Result<Self, String> {
         let mut pager = Pager::new(storage);
         if pager.num_pages() == 0 {
-            LeafMut::init(pager.page_mut(CATALOG_PAGE).map_err(io_err)?);
+            let root = btree::create(&mut pager)?;
+            debug_assert_eq!(root, CATALOG_PAGE);
             pager.flush().map_err(io_err)?;
         }
         let tables = read_catalog(&mut pager)?;
@@ -97,26 +99,29 @@ impl<S: Storage> Database<S> {
             }
         }
 
-        let table = Table {
+        // The catalog row needs the root page, so it can only be built once
+        // the tree exists. Check its size first so a too-long definition
+        // fails before any page is allocated.
+        let mut table = Table {
             name,
             columns,
-            root: self.pager.num_pages(),
+            root: 0,
         };
-        let entry = record::encode(&[
-            Value::Str(table.name.clone()),
-            Value::Int(table.root as i64),
-            Value::Str(create_sql(&table)),
-        ]);
+        let sql = create_sql(&table);
+        let entry = |root| {
+            record::encode(&[
+                Value::Str(table.name.clone()),
+                Value::Int(root as i64),
+                Value::Str(sql.clone()),
+            ])
+        };
+        if entry(0).len() > btree::MAX_PAYLOAD {
+            return Err("table definition is too long".into());
+        }
 
-        // Add the catalog row first: if the catalog is full, nothing changes.
-        let catalog = self.pager.page_mut(CATALOG_PAGE).map_err(io_err)?;
-        let mut catalog = LeafMut::new(catalog)?;
-        let rowid = next_rowid(&catalog.as_ref());
-        catalog.insert(rowid, &entry).map_err(|e| match e {
-            InsertError::Full => "too many tables: the catalog page is full".to_string(),
-            InsertError::DuplicateKey => unreachable!("rowid is past the last one"),
-        })?;
-        LeafMut::init(self.pager.page_mut(table.root).map_err(io_err)?);
+        table.root = btree::create(&mut self.pager)?;
+        let rowid = next_rowid(&mut self.pager, CATALOG_PAGE)?;
+        btree::insert(&mut self.pager, CATALOG_PAGE, rowid, &entry(table.root))?;
 
         self.pager.flush().map_err(io_err)?;
         self.tables.push(table);
@@ -142,16 +147,8 @@ impl<S: Storage> Database<S> {
         }
 
         let root = table.root;
-        let page = self.pager.page_mut(root).map_err(io_err)?;
-        let mut leaf = LeafMut::new(page)?;
-        let rowid = next_rowid(&leaf.as_ref());
-        leaf.insert(rowid, &record::encode(&values))
-            .map_err(|e| match e {
-                InsertError::Full => {
-                    format!("table {name} is full (a table is one page until B+tree splits exist)")
-                }
-                InsertError::DuplicateKey => unreachable!("rowid is past the last one"),
-            })?;
+        let rowid = next_rowid(&mut self.pager, root)?;
+        btree::insert(&mut self.pager, root, rowid, &record::encode(&values))?;
 
         self.pager.flush().map_err(io_err)?;
         Ok(Output::Done)
@@ -162,11 +159,10 @@ impl<S: Storage> Database<S> {
         let columns = table.columns.iter().map(|(c, _)| c.clone()).collect();
         let root = table.root;
 
-        let leaf = Leaf::new(self.pager.page(root).map_err(io_err)?)?;
-        let rows = leaf
-            .iter()
+        let rows = btree::scan(&mut self.pager, root)?
+            .into_iter()
             .map(|(rowid, payload)| {
-                record::decode(payload).map_err(|e| format!("row {rowid} of {name}: {e}"))
+                record::decode(&payload).map_err(|e| format!("row {rowid} of {name}: {e}"))
             })
             .collect::<Result<_, _>>()?;
         Ok(Output::Rows { columns, rows })
@@ -185,16 +181,20 @@ impl<S: Storage> Database<S> {
     }
 }
 
-/// Read every table from the catalog page.
+/// Read every table from the catalog tree.
 fn read_catalog<S: Storage>(pager: &mut Pager<S>) -> Result<Vec<Table>, String> {
-    let catalog = Leaf::new(pager.page(CATALOG_PAGE).map_err(io_err)?)
-        .map_err(|e| format!("not a database file: page 0 is not a catalog ({e})"))?;
+    let page_type = pager.page(CATALOG_PAGE).map_err(io_err)?[0];
+    if page_type != LEAF_TYPE && page_type != INTERIOR_TYPE {
+        return Err(format!(
+            "not a database file: page 0 has unknown type {page_type}"
+        ));
+    }
 
-    catalog
-        .iter()
+    btree::scan(pager, CATALOG_PAGE)?
+        .into_iter()
         .map(|(rowid, payload)| {
             let bad = |why: &str| format!("corrupt catalog entry {rowid}: {why}");
-            let row = record::decode(payload).map_err(|e| bad(&e))?;
+            let row = record::decode(&payload).map_err(|e| bad(&e))?;
             let [Value::Str(name), Value::Int(root), Value::Str(sql)] = row.as_slice() else {
                 return Err(bad("expected (name, root_page, sql)"));
             };
@@ -229,11 +229,12 @@ fn create_sql(table: &Table) -> String {
     format!("CREATE TABLE {} ({})", table.name, columns.join(", "))
 }
 
-/// One more than the largest rowid in the page, or 1 if it is empty.
-fn next_rowid(leaf: &Leaf) -> i64 {
-    match leaf.cell_count() {
-        0 => 1,
-        n => leaf.rowid(n - 1) + 1,
+/// One more than the largest rowid in the tree, or 1 if it is empty.
+fn next_rowid<S: Storage>(pager: &mut Pager<S>, root: usize) -> Result<i64, String> {
+    match btree::last_rowid(pager, root)? {
+        None => Ok(1),
+        Some(i64::MAX) => Err("out of rowids".into()),
+        Some(last) => Ok(last + 1),
     }
 }
 
@@ -335,22 +336,45 @@ mod tests {
     }
 
     #[test]
-    fn full_table_errors_and_keeps_existing_rows() {
+    fn tables_grow_past_one_page() {
         let mut db = users();
         let name = "x".repeat(100);
-        let mut inserted = 0;
-        let err = loop {
-            match run(
+        let expected: Vec<Vec<Value>> = (0..5000).map(|id| row(id, &name)).collect();
+        for id in 0..5000 {
+            run(
                 &mut db,
-                &format!("INSERT INTO users VALUES ({inserted}, '{name}')"),
-            ) {
-                Ok(_) => inserted += 1,
-                Err(e) => break e,
-            }
-        };
-        assert!(err.contains("is full"), "{err}");
-        assert!(inserted > 10);
-        assert_eq!(rows(&mut db, "users").len(), inserted as usize);
+                &format!("INSERT INTO users VALUES ({id}, '{name}')"),
+            )
+            .unwrap();
+        }
+        assert!(db.pager.num_pages() > 100);
+        assert_eq!(rows(&mut db, "users"), expected);
+
+        let mut db = Database::open(db.into_storage()).unwrap();
+        assert_eq!(rows(&mut db, "users"), expected);
+    }
+
+    #[test]
+    fn many_tables() {
+        let mut db = Database::open(MemoryStorage::new()).unwrap();
+        let long_name = "c".repeat(100);
+        for t in 0..300 {
+            run(&mut db, &format!("CREATE TABLE t{t} ({long_name} INTEGER)")).unwrap();
+            run(&mut db, &format!("INSERT INTO t{t} VALUES ({t})")).unwrap();
+        }
+        let mut db = Database::open(db.into_storage()).unwrap();
+        assert_eq!(db.table_names().len(), 300);
+        assert_eq!(rows(&mut db, "t0"), vec![vec![Value::Int(0)]]);
+        assert_eq!(rows(&mut db, "t299"), vec![vec![Value::Int(299)]]);
+    }
+
+    #[test]
+    fn row_too_large() {
+        let mut db = users();
+        let big = "x".repeat(btree::MAX_PAYLOAD);
+        let err = run(&mut db, &format!("INSERT INTO users VALUES (1, '{big}')")).unwrap_err();
+        assert!(err.contains("most allowed"), "{err}");
+        assert!(rows(&mut db, "users").is_empty());
     }
 
     #[test]
@@ -398,10 +422,10 @@ mod tests {
     #[test]
     fn catalog_stores_create_sql() {
         let mut db = users();
-        let catalog = Leaf::new(db.pager.page(CATALOG_PAGE).unwrap()).unwrap();
-        let entry = record::decode(catalog.payload(0)).unwrap();
+        let catalog = btree::scan(&mut db.pager, CATALOG_PAGE).unwrap();
+        assert_eq!(catalog.len(), 1);
         assert_eq!(
-            entry,
+            record::decode(&catalog[0].1).unwrap(),
             vec![
                 Value::Str("users".into()),
                 Value::Int(1),
