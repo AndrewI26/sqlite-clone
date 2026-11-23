@@ -10,6 +10,16 @@ pub enum Token {
     Semicolon,
     Star,
     Eq,
+    /// `!=` or `<>`
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,6 +33,15 @@ pub enum Keyword {
     Table,
     Integer,
     Text,
+    Where,
+    Order,
+    By,
+    Asc,
+    Desc,
+    Limit,
+    And,
+    Or,
+    Not,
 }
 
 impl Keyword {
@@ -37,6 +56,15 @@ impl Keyword {
             "TABLE" => Some(Keyword::Table),
             "INTEGER" | "INT" => Some(Keyword::Integer),
             "TEXT" => Some(Keyword::Text),
+            "WHERE" => Some(Keyword::Where),
+            "ORDER" => Some(Keyword::Order),
+            "BY" => Some(Keyword::By),
+            "ASC" => Some(Keyword::Asc),
+            "DESC" => Some(Keyword::Desc),
+            "LIMIT" => Some(Keyword::Limit),
+            "AND" => Some(Keyword::And),
+            "OR" => Some(Keyword::Or),
+            "NOT" => Some(Keyword::Not),
             _ => None,
         }
     }
@@ -89,16 +117,28 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             }
             tokens.push(Token::Str(s));
         } else {
+            chars.next();
+            // Two-character operators look at the character after `c`.
+            let mut followed_by = |next: char| chars.next_if_eq(&next).is_some();
             tokens.push(match c {
                 '(' => Token::LParen,
                 ')' => Token::RParen,
                 ',' => Token::Comma,
                 ';' => Token::Semicolon,
                 '*' => Token::Star,
+                '+' => Token::Plus,
+                '-' => Token::Minus,
+                '/' => Token::Slash,
+                '%' => Token::Percent,
                 '=' => Token::Eq,
+                '<' if followed_by('=') => Token::LtEq,
+                '<' if followed_by('>') => Token::NotEq,
+                '<' => Token::Lt,
+                '>' if followed_by('=') => Token::GtEq,
+                '>' => Token::Gt,
+                '!' if followed_by('=') => Token::NotEq,
                 _ => return Err(format!("unexpected character '{c}'")),
             });
-            chars.next();
         }
     }
 
@@ -140,5 +180,46 @@ mod tests {
     #[test]
     fn unterminated_string_errors() {
         assert!(tokenize("'oops").is_err());
+    }
+
+    #[test]
+    fn operators() {
+        use Token::*;
+        assert_eq!(
+            tokenize("= != <> < <= > >= + - * / %").unwrap(),
+            vec![
+                Eq, NotEq, NotEq, Lt, LtEq, Gt, GtEq, Plus, Minus, Star, Slash, Percent
+            ]
+        );
+        // No spaces needed, and `<` / `>` alone don't swallow what follows.
+        assert_eq!(
+            tokenize("a<=1>b<-2").unwrap(),
+            vec![
+                Ident("a".into()),
+                LtEq,
+                Int(1),
+                Gt,
+                Ident("b".into()),
+                Lt,
+                Minus,
+                Int(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn lone_bang_errors() {
+        assert!(tokenize("a ! b").is_err());
+    }
+
+    #[test]
+    fn new_keywords() {
+        use Keyword::*;
+        assert_eq!(
+            tokenize("where order by asc desc limit and or not").unwrap(),
+            [Where, Order, By, Asc, Desc, Limit, And, Or, Not]
+                .map(Token::Keyword)
+                .to_vec()
+        );
     }
 }
