@@ -1,4 +1,5 @@
-//! B+tree storage for tables. For now only leaf pages exist.
+//! B+tree storage for tables.
 
 mod bytes;
+pub mod interior;
 pub mod leaf;
