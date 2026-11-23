@@ -75,6 +75,7 @@
 //! - **Rows bigger than a page.** These just return [`InsertError::Full`],
 //!   even on an empty page.
 
+use super::bytes::{read_i64, read_u16, read_u32, write_i64, write_u16, write_u32};
 use crate::pager::{PAGE_SIZE, Page};
 
 /// Value of the header's first byte on a leaf page. A zeroed page (type 0)
@@ -254,30 +255,6 @@ fn check_type(page: &Page) -> Result<(), String> {
 
 fn content_start(page: &Page) -> usize {
     read_u16(page, CONTENT_START) as usize
-}
-
-fn read_u16(page: &Page, at: usize) -> u16 {
-    u16::from_le_bytes(page[at..at + 2].try_into().unwrap())
-}
-
-fn read_u32(page: &Page, at: usize) -> u32 {
-    u32::from_le_bytes(page[at..at + 4].try_into().unwrap())
-}
-
-fn read_i64(page: &Page, at: usize) -> i64 {
-    i64::from_le_bytes(page[at..at + 8].try_into().unwrap())
-}
-
-fn write_u16(page: &mut Page, at: usize, value: u16) {
-    page[at..at + 2].copy_from_slice(&value.to_le_bytes());
-}
-
-fn write_u32(page: &mut Page, at: usize, value: u32) {
-    page[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn write_i64(page: &mut Page, at: usize, value: i64) {
-    page[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
 #[cfg(test)]
