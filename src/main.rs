@@ -1,3 +1,4 @@
+mod btree;
 mod pager;
 mod parser;
 mod record;

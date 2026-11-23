@@ -12,7 +12,7 @@ const TAG_STR: u8 = 2;
 ///   Int -> 8 bytes, little-endian
 ///   Str -> length as u32 little-endian, then the UTF-8 bytes
 /// ```
-fn encode(row: &[Value]) -> Vec<u8> {
+pub(crate) fn encode(row: &[Value]) -> Vec<u8> {
     let count = u8::try_from(row.len()).expect("a row can have at most 255 columns");
     let mut bytes = vec![count];
 
@@ -41,7 +41,7 @@ fn encode(row: &[Value]) -> Vec<u8> {
 ///
 /// Errors if the bytes are cut short, have an unknown type tag, contain
 /// invalid UTF-8, or have bytes left over after the last value.
-fn decode(bytes: &[u8]) -> Result<Vec<Value>, String> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Value>, String> {
     let mut reader = Reader { bytes };
 
     let count = reader.take::<1>()?[0] as usize;
