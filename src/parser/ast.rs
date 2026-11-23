@@ -9,8 +9,31 @@ pub enum Statement {
         values: Vec<Value>,
     },
     Select {
+        columns: Columns,
         table: String,
+        /// `WHERE`: keep only rows where this is true.
+        filter: Option<Expr>,
+        /// `ORDER BY`: sort keys, most significant first.
+        order_by: Vec<OrderBy>,
+        /// `LIMIT`: return at most this many rows.
+        limit: Option<usize>,
     },
+}
+
+/// What a `SELECT` returns for each row.
+#[derive(Debug, PartialEq)]
+pub enum Columns {
+    /// `*`: every column of the table, in table order.
+    All,
+    /// One value per expression.
+    List(Vec<Expr>),
+}
+
+/// One `ORDER BY` key.
+#[derive(Debug, PartialEq)]
+pub struct OrderBy {
+    pub expr: Expr,
+    pub descending: bool,
 }
 
 #[derive(Debug, PartialEq)]

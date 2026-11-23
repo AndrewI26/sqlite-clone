@@ -27,7 +27,7 @@ use crate::btree::{self, interior::INTERIOR_TYPE, leaf::LEAF_TYPE};
 use crate::pager::{Pager, Storage};
 use crate::parser::{
     self,
-    ast::{Statement, Type, Value},
+    ast::{Columns, Statement, Type, Value},
 };
 use crate::record;
 
@@ -85,7 +85,16 @@ impl<S: Storage> Database<S> {
         match statement {
             Statement::Create { table, columns } => self.create(table, columns),
             Statement::Insert { table, values } => self.insert(&table, values),
-            Statement::Select { table } => self.select(&table),
+            Statement::Select {
+                columns: Columns::All,
+                table,
+                filter: None,
+                order_by,
+                limit: None,
+            } if order_by.is_empty() => self.select(&table),
+            Statement::Select { .. } => {
+                Err("only SELECT * FROM <table> is supported so far".into())
+            }
         }
     }
 

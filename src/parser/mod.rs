@@ -1,15 +1,27 @@
 //! SQL text -> tokens -> `Statement`.
 //!
 //! Grammar so far:
-//!   SELECT * FROM <table>
-//!   INSERT INTO <table> VALUES ( <value> , ... )
-//!   CREATE TABLE <table> ( <column> <type> , ... )
-//! Each may end with an optional `;`.
+//!
+//! ```text
+//! SELECT ( * | <expr> , ... ) FROM <table>
+//!     [ WHERE <expr> ]
+//!     [ ORDER BY <expr> [ ASC | DESC ] , ... ]
+//!     [ LIMIT <integer> ]
+//! INSERT INTO <table> VALUES ( <value> , ... )
+//! CREATE TABLE <table> ( <column> <type> , ... )
+//! ```
+//!
+//! Each may end with an optional `;`. Expressions are literals, column
+//! names, parentheses, `-x`, `NOT x`, and the binary operators listed in
+//! [`ast::BinaryOp`], with the usual SQL precedence.
 
 pub mod ast;
 pub mod tokenizer;
 
-use ast::{BinaryOp, Expr, NEG_PRECEDENCE, NOT_PRECEDENCE, Statement, Type, UnaryOp, Value};
+use ast::{
+    BinaryOp, Columns, Expr, NEG_PRECEDENCE, NOT_PRECEDENCE, OrderBy, Statement, Type, UnaryOp,
+    Value,
+};
 use tokenizer::{Keyword, Token};
 
 /// Parse one SQL statement.
@@ -42,13 +54,54 @@ impl Parser {
         Ok(statement)
     }
 
-    // SELECT * FROM <table>
+    // SELECT ( * | <expr>, ... ) FROM <table> [WHERE ..] [ORDER BY ..] [LIMIT ..]
     fn parse_select(&mut self) -> Result<Statement, String> {
         self.expect(Token::Keyword(Keyword::Select))?;
-        self.expect(Token::Star)?;
+        let columns = if self.eat(Token::Star) {
+            Columns::All
+        } else {
+            Columns::List(self.separated(Self::expr)?)
+        };
         self.expect(Token::Keyword(Keyword::From))?;
         let table = self.ident()?;
-        Ok(Statement::Select { table })
+
+        let filter = if self.eat(Token::Keyword(Keyword::Where)) {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+
+        let mut order_by = Vec::new();
+        if self.eat(Token::Keyword(Keyword::Order)) {
+            self.expect(Token::Keyword(Keyword::By))?;
+            order_by = self.separated(|p| {
+                let expr = p.expr()?;
+                let descending = if p.eat(Token::Keyword(Keyword::Desc)) {
+                    true
+                } else {
+                    p.eat(Token::Keyword(Keyword::Asc));
+                    false
+                };
+                Ok(OrderBy { expr, descending })
+            })?;
+        }
+
+        let limit = if self.eat(Token::Keyword(Keyword::Limit)) {
+            match self.next() {
+                Some(Token::Int(n)) => Some(n as usize),
+                other => return Err(format!("expected a number after LIMIT, found {other:?}")),
+            }
+        } else {
+            None
+        };
+
+        Ok(Statement::Select {
+            columns,
+            table,
+            filter,
+            order_by,
+            limit,
+        })
     }
 
     // INSERT INTO <table> VALUES ( <value> , ... )
@@ -75,15 +128,23 @@ impl Parser {
     /// `( item , item , ... )` with at least one item.
     fn comma_list<T>(
         &mut self,
-        mut item: impl FnMut(&mut Self) -> Result<T, String>,
+        item: impl FnMut(&mut Self) -> Result<T, String>,
     ) -> Result<Vec<T>, String> {
         self.expect(Token::LParen)?;
+        let items = self.separated(item)?;
+        self.expect(Token::RParen)?;
+        Ok(items)
+    }
+
+    /// `item , item , ...` with at least one item and no brackets.
+    fn separated<T>(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
         let mut items = vec![item(self)?];
-        while self.peek() == Some(&Token::Comma) {
-            self.next();
+        while self.eat(Token::Comma) {
             items.push(item(self)?);
         }
-        self.expect(Token::RParen)?;
         Ok(items)
     }
 
@@ -172,6 +233,16 @@ impl Parser {
         let token = self.tokens.get(self.pos).cloned();
         self.pos += 1;
         token
+    }
+
+    /// Consume the next token if it is `token`, and say whether it was.
+    fn eat(&mut self, token: Token) -> bool {
+        if self.peek() == Some(&token) {
+            self.next();
+            true
+        } else {
+            false
+        }
     }
 
     fn expect(&mut self, expected: Token) -> Result<(), String> {
@@ -316,8 +387,58 @@ mod tests {
         assert_eq!(
             parse("SELECT * FROM users;").unwrap(),
             Statement::Select {
-                table: "users".into()
+                columns: Columns::All,
+                table: "users".into(),
+                filter: None,
+                order_by: vec![],
+                limit: None,
             }
+        );
+    }
+
+    #[test]
+    fn select_with_everything() {
+        assert_eq!(
+            parse(
+                "SELECT name, age + 1 FROM users WHERE age >= 18 \
+                 ORDER BY age DESC, name ASC, id LIMIT 10;"
+            )
+            .unwrap(),
+            Statement::Select {
+                columns: Columns::List(vec![
+                    *col("name"),
+                    Expr::Binary(col("age"), BinaryOp::Add, int(1)),
+                ]),
+                table: "users".into(),
+                filter: Some(Expr::Binary(col("age"), BinaryOp::GtEq, int(18))),
+                order_by: vec![
+                    OrderBy {
+                        expr: *col("age"),
+                        descending: true
+                    },
+                    OrderBy {
+                        expr: *col("name"),
+                        descending: false
+                    },
+                    OrderBy {
+                        expr: *col("id"),
+                        descending: false
+                    },
+                ],
+                limit: Some(10),
+            }
+        );
+    }
+
+    #[test]
+    fn select_star_is_not_multiplication() {
+        // `*` right after SELECT means all columns; elsewhere it multiplies.
+        let Statement::Select { columns, .. } = parse("SELECT a * 2 FROM t").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            columns,
+            Columns::List(vec![Expr::Binary(col("a"), BinaryOp::Mul, int(2))])
         );
     }
 
@@ -349,5 +470,17 @@ mod tests {
         assert!(parse("SELECT FROM users").is_err());
         assert!(parse("SELECT * FROM users extra").is_err());
         assert!(parse("INSERT INTO users VALUES ()").is_err());
+        for bad in [
+            "SELECT * FROM t WHERE",
+            "SELECT * FROM t ORDER age",
+            "SELECT * FROM t ORDER BY",
+            "SELECT * FROM t LIMIT",
+            "SELECT * FROM t LIMIT 'x'",
+            "SELECT * FROM t LIMIT 5 WHERE a = 1", // clauses out of order
+            "SELECT a, FROM t",
+            "SELECT *, a FROM t",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} should not parse");
+        }
     }
 }
