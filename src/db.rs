@@ -24,10 +24,11 @@
 //! a crash in the middle of a flush can leave a half-written file.
 
 use crate::btree::{self, interior::INTERIOR_TYPE, leaf::LEAF_TYPE};
+use crate::eval;
 use crate::pager::{Pager, Storage};
 use crate::parser::{
     self,
-    ast::{Columns, Statement, Type, Value},
+    ast::{Columns, Expr, OrderBy, Statement, Type, Value},
 };
 use crate::record;
 
@@ -86,15 +87,12 @@ impl<S: Storage> Database<S> {
             Statement::Create { table, columns } => self.create(table, columns),
             Statement::Insert { table, values } => self.insert(&table, values),
             Statement::Select {
-                columns: Columns::All,
+                columns,
                 table,
-                filter: None,
+                filter,
                 order_by,
-                limit: None,
-            } if order_by.is_empty() => self.select(&table),
-            Statement::Select { .. } => {
-                Err("only SELECT * FROM <table> is supported so far".into())
-            }
+                limit,
+            } => self.select(&table, columns, filter, order_by, limit),
         }
     }
 
@@ -163,18 +161,84 @@ impl<S: Storage> Database<S> {
         Ok(Output::Done)
     }
 
-    fn select(&mut self, name: &str) -> Result<Output, String> {
+    /// Scan the whole table in rowid order, keep rows matching `filter`,
+    /// sort by `order_by`, cut to `limit`, then evaluate `columns`.
+    fn select(
+        &mut self,
+        name: &str,
+        columns: Columns,
+        filter: Option<Expr>,
+        order_by: Vec<OrderBy>,
+        limit: Option<usize>,
+    ) -> Result<Output, String> {
         let table = self.find_table(name)?;
-        let columns = table.columns.iter().map(|(c, _)| c.clone()).collect();
+        let names: Vec<String> = table.columns.iter().map(|(c, _)| c.clone()).collect();
         let root = table.root;
 
-        let rows = btree::scan(&mut self.pager, root)?
-            .into_iter()
-            .map(|(rowid, payload)| {
-                record::decode(&payload).map_err(|e| format!("row {rowid} of {name}: {e}"))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Output::Rows { columns, rows })
+        let outputs = match columns {
+            Columns::All => names.iter().map(|n| Expr::Column(n.clone())).collect(),
+            Columns::List(exprs) => exprs,
+        };
+        // Catch unknown columns up front, even if no row would reach them.
+        for expr in filter
+            .iter()
+            .chain(&outputs)
+            .chain(order_by.iter().map(|o| &o.expr))
+        {
+            eval::check(expr, &names)?;
+        }
+
+        // Each kept row as (its ORDER BY keys, its output values). Keys are
+        // computed from the full row, so you can sort by a column you don't
+        // select.
+        let mut results: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        for (rowid, payload) in btree::scan(&mut self.pager, root)? {
+            // Without ORDER BY, rows come out in scan order, so stop at the limit.
+            if order_by.is_empty() && limit.is_some_and(|n| results.len() >= n) {
+                break;
+            }
+            let row =
+                record::decode(&payload).map_err(|e| format!("row {rowid} of {name}: {e}"))?;
+            if let Some(filter) = &filter
+                && !eval::is_true(&eval::eval(filter, &names, &row)?)?
+            {
+                continue;
+            }
+            let keys = order_by
+                .iter()
+                .map(|o| eval::eval(&o.expr, &names, &row))
+                .collect::<Result<_, _>>()?;
+            let values = outputs
+                .iter()
+                .map(|e| eval::eval(e, &names, &row))
+                .collect::<Result<_, _>>()?;
+            results.push((keys, values));
+        }
+
+        // Stable, so rows with equal keys keep their rowid order.
+        results.sort_by(|(a, _), (b, _)| {
+            order_by
+                .iter()
+                .zip(a.iter().zip(b))
+                .map(|(o, (a, b))| {
+                    let ordering = eval::compare(a, b);
+                    if o.descending {
+                        ordering.reverse()
+                    } else {
+                        ordering
+                    }
+                })
+                .find(|ordering| ordering.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if let Some(n) = limit {
+            results.truncate(n);
+        }
+
+        Ok(Output::Rows {
+            columns: outputs.iter().map(ToString::to_string).collect(),
+            rows: results.into_iter().map(|(_, values)| values).collect(),
+        })
     }
 
     fn find_table(&self, name: &str) -> Result<&Table, String> {
@@ -439,6 +503,192 @@ mod tests {
                 Value::Str("users".into()),
                 Value::Int(1),
                 Value::Str("CREATE TABLE users (id INTEGER, name TEXT)".into()),
+            ]
+        );
+    }
+
+    // ---- SELECT clauses ---------------------------------------------------
+
+    /// A `people` table: (id, name, age).
+    fn people() -> Database<MemoryStorage> {
+        let mut db = Database::open(MemoryStorage::new()).unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE people (id INTEGER, name TEXT, age INTEGER)",
+        )
+        .unwrap();
+        for (id, name, age) in [
+            (1, "carol", 41),
+            (2, "alice", 30),
+            (3, "dave", 17),
+            (4, "bob", 30),
+            (5, "erin", 25),
+        ] {
+            run(
+                &mut db,
+                &format!("INSERT INTO people VALUES ({id}, '{name}', {age})"),
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    /// Run a query and return (column headings, rows as strings).
+    fn query(db: &mut Database<MemoryStorage>, sql: &str) -> (Vec<String>, Vec<String>) {
+        match run(db, sql).unwrap_or_else(|e| panic!("{sql}: {e}")) {
+            Output::Rows { columns, rows } => (
+                columns,
+                rows.iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    })
+                    .collect(),
+            ),
+            Output::Done => panic!("{sql} returned no rows"),
+        }
+    }
+
+    fn query_rows(db: &mut Database<MemoryStorage>, sql: &str) -> Vec<String> {
+        query(db, sql).1
+    }
+
+    #[test]
+    fn where_filters_rows() {
+        let mut db = people();
+        assert_eq!(
+            query_rows(&mut db, "SELECT name FROM people WHERE age >= 30"),
+            ["carol", "alice", "bob"]
+        );
+        assert_eq!(
+            query_rows(
+                &mut db,
+                "SELECT name FROM people WHERE age = 30 AND name != 'bob'"
+            ),
+            ["alice"]
+        );
+        assert_eq!(
+            query_rows(
+                &mut db,
+                "SELECT id FROM people WHERE NOT (age < 18 OR age > 40)"
+            ),
+            ["2", "4", "5"]
+        );
+        assert!(query_rows(&mut db, "SELECT * FROM people WHERE age > 100").is_empty());
+    }
+
+    #[test]
+    fn column_lists_and_expressions() {
+        let mut db = people();
+        assert_eq!(
+            query(
+                &mut db,
+                "SELECT name, age + 1, id * 10 FROM people WHERE id <= 2"
+            ),
+            (
+                vec!["name".into(), "age + 1".into(), "id * 10".into()],
+                vec!["carol|42|10".into(), "alice|31|20".into()]
+            )
+        );
+        // Columns in any order, repeated, or constant.
+        assert_eq!(
+            query_rows(&mut db, "SELECT age, id, id, 'x' FROM people WHERE id = 3"),
+            ["17|3|3|x"]
+        );
+    }
+
+    #[test]
+    fn order_by() {
+        let mut db = people();
+        assert_eq!(
+            query_rows(&mut db, "SELECT name FROM people ORDER BY name"),
+            ["alice", "bob", "carol", "dave", "erin"]
+        );
+        assert_eq!(
+            query_rows(&mut db, "SELECT name FROM people ORDER BY age DESC"),
+            ["carol", "alice", "bob", "erin", "dave"],
+            "ties (alice, bob) keep rowid order"
+        );
+        assert_eq!(
+            query_rows(&mut db, "SELECT name FROM people ORDER BY age, name DESC"),
+            ["dave", "erin", "bob", "alice", "carol"]
+        );
+        // Sorting by an expression, and by a column that isn't selected.
+        assert_eq!(
+            query_rows(&mut db, "SELECT id FROM people ORDER BY age % 10, id"),
+            ["2", "4", "1", "5", "3"]
+        );
+    }
+
+    #[test]
+    fn limit() {
+        let mut db = people();
+        assert_eq!(
+            query_rows(&mut db, "SELECT id FROM people LIMIT 2"),
+            ["1", "2"]
+        );
+        assert!(query_rows(&mut db, "SELECT id FROM people LIMIT 0").is_empty());
+        assert_eq!(
+            query_rows(&mut db, "SELECT id FROM people LIMIT 99").len(),
+            5
+        );
+        // LIMIT applies after WHERE and ORDER BY.
+        assert_eq!(
+            query_rows(
+                &mut db,
+                "SELECT name FROM people WHERE age > 18 ORDER BY age DESC LIMIT 2"
+            ),
+            ["carol", "alice"]
+        );
+    }
+
+    #[test]
+    fn select_errors() {
+        let mut db = people();
+        let err = |db: &mut Database<_>, sql| run(db, sql).unwrap_err();
+        assert!(err(&mut db, "SELECT height FROM people").contains("no such column: height"));
+        assert!(err(&mut db, "SELECT * FROM people WHERE height > 1").contains("height"));
+        assert!(err(&mut db, "SELECT * FROM people ORDER BY height").contains("height"));
+        assert!(err(&mut db, "SELECT * FROM people WHERE name").contains("true/false"));
+        assert!(err(&mut db, "SELECT age / (id - 3) FROM people").contains("division by zero"));
+
+        // Unknown columns are caught even when the table is empty.
+        run(&mut db, "CREATE TABLE empty (a INTEGER)").unwrap();
+        assert!(err(&mut db, "SELECT * FROM empty WHERE b = 1").contains("no such column: b"));
+    }
+
+    #[test]
+    fn where_on_a_multi_page_table() {
+        let mut db = users();
+        for id in 1..=3000 {
+            run(
+                &mut db,
+                &format!("INSERT INTO users VALUES ({id}, 'user {id}')"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            rows(&mut db, "users").len(),
+            3000,
+            "sanity: the table spans many pages"
+        );
+        let got = match run(
+            &mut db,
+            "SELECT id FROM users WHERE id % 1000 = 0 ORDER BY id DESC",
+        )
+        .unwrap()
+        {
+            Output::Rows { rows, .. } => rows,
+            Output::Done => unreachable!(),
+        };
+        assert_eq!(
+            got,
+            vec![
+                vec![Value::Int(3000)],
+                vec![Value::Int(2000)],
+                vec![Value::Int(1000)]
             ]
         );
     }
