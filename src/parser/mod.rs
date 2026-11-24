@@ -158,6 +158,10 @@ impl Parser {
     fn value(&mut self) -> Result<Value, String> {
         match self.next() {
             Some(Token::Int(n)) => Ok(Value::Int(n)),
+            Some(Token::Minus) => match self.next() {
+                Some(Token::Int(n)) => Ok(Value::Int(-n)),
+                other => Err(format!("expected a number after '-', found {other:?}")),
+            },
             Some(Token::Str(s)) => Ok(Value::Str(s)),
             other => Err(format!("expected a value, found {other:?}")),
         }
@@ -451,6 +455,18 @@ mod tests {
                 values: vec![Value::Int(1), Value::Str("alice".into())],
             }
         );
+    }
+
+    #[test]
+    fn insert_negative_numbers() {
+        assert_eq!(
+            parse("INSERT INTO t VALUES (-5, 0, - 3)").unwrap(),
+            Statement::Insert {
+                table: "t".into(),
+                values: vec![Value::Int(-5), Value::Int(0), Value::Int(-3)],
+            }
+        );
+        assert!(parse("INSERT INTO t VALUES (-'x')").is_err());
     }
 
     #[test]
