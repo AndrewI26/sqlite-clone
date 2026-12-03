@@ -42,6 +42,10 @@ SQL text
   - Create table queries:
     - Allocates a new empty leaf page as the tables root
     - Inserts a new row into the catalog tree
+
+## Catalog
+
+- Records what tables exist, what columns they have, where their data is stored
   
 ## Milestones
 
