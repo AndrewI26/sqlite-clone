@@ -15,7 +15,7 @@ SQL text
 
 ## How the pieces work
 
-- **Pager**: the file is an array of 4096-byte pages; page `n` is at offset `n * 4096`. Load pages on demand, mark changed ones dirty, write them back on exit.
+- **Pager**: the file is an array of 4096-byte pages; page `n` is at offset `n * 4096`. Load pages on demand, mark changed ones dirty, write them back after every write statement.
 - **Pages / nodes**: leaf pages hold rows sorted by rowid (slotted page: pointer array at the front, cells packed from the back). Interior pages hold `(child page, key)` pairs.
 - **Records**: a row is encoded as column count, a type tag per column, then the values.
 - **B+tree**: insert finds the right leaf; when it's full, split it in half and push a key up to the parent (the root splitting adds a level). Leaves link to their right sibling so scans are easy.
@@ -46,6 +46,17 @@ SQL text
 ## Catalog
 
 - Records what tables exist, what columns they have, where their data is stored
+
+## Pager
+
+The layer between the B+tree and the file. The B+tree never does I/O; it asks the pager for pages by number.
+
+- `page(n)`: read-only access. Loads page `n` from storage on first use and caches it. A page past the end comes back zeroed.
+- `page_mut(n)`: same, but marks the page dirty. Touching a page past the end grows the database, which is how new pages are allocated (the next page is always `num_pages()`).
+- `flush()`: writes only the dirty pages, then fsyncs. Every write statement flushes before it returns, so a successful `CREATE`/`INSERT` is on disk.
+- Cached pages are raw 4096-byte arrays in the same format as on disk, so loading or saving a page is a plain copy with no serialization step.
+- Nothing is ever evicted: every page touched stays in memory. A real database would bound the cache (e.g. LRU) and write dirty pages back before evicting them.
+- Storage is a trait with two backends: `FileStorage` (page `n` at offset `n * 4096`) and `MemoryStorage` (used with no file path, and in tests).
 
 ## Data storage
 
