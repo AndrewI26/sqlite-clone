@@ -46,7 +46,74 @@ SQL text
 ## Catalog
 
 - Records what tables exist, what columns they have, where their data is stored
-  
+
+## Data storage
+
+### File
+
+The file is just 4096-byte pages. Size is always a multiple of 4096.
+
+Each page is one of two types, identified by byte 0: 1 = leaf, 2 = interior.
+Pages refer to each other by page number (u32)
+
+#### Leaf page (holds row)
+
+```text
+offset  size  field
+0       1     page_type = 1
+1       1     reserved (0)
+2       2     cell_count            u16
+4       2     cell_content_start    u16   offset of the lowest cell; 4096 when empty
+6       2     reserved (0)
+8       4     next_leaf             u32   right sibling's page number; 0 = none
+12      2×N   slot array            N × u16 cell offsets, sorted by rowid
+...           free space
+...           cells, packed against the end of the page
+4096
+```
+
+#### Interior page
+
+```text
+offset  size   field
+0       1      page_type = 2
+1       1      reserved (0)
+2       2      key_count     u16
+4       4      right_child   u32   child for rowids > every key
+8       12×K   cells, sorted by key:
+                 [child: u32][key: i64]   child holds rowids ≤ key
+```
+
+#### Record
+
+[column_count: u8] [type tag: u8 × column_count] [values in column order]
+
+tag 1 = INTEGER → 8 bytes, i64
+tag 2 = TEXT    → u32 byte length, then that many UTF-8 bytes
+
+#### Details
+
+- All integers are little-endian.
+- Leaf cell: `[rowid: i64][payload_len: u16][payload]`, where the payload is a record. Cells sit in insertion order; only the slots are sorted.
+- Interior cells are fixed-size (12 bytes), so cell `i` is at `8 + 12i` and no slot array is needed. Max 340 keys per page.
+- A record is at most 2030 bytes (about half a page), so a full leaf can always split into two. There are no overflow pages.
+- Records don't store column names; those come from the catalog's `sql`.
+- Page order in the file is allocation order, not tree order.
+
+#### Example
+
+Page 1 after `INSERT INTO users VALUES (1, 'alice')` (offsets within the page):
+
+```text
+0000: 01 00 01 00 E2 0F 00 00 00 00 00 00   leaf, 1 cell, content at 4066, next_leaf=0
+000C: E2 0F                                 slot 0 -> 4066
+0FE2: 01 00 00 00 00 00 00 00               rowid 1
+      14 00                                 payload length 20
+      02 01 02                              2 columns: INTEGER, TEXT
+      01 00 00 00 00 00 00 00               1
+      05 00 00 00 61 6C 69 63 65            "alice"
+```
+
 ## Milestones
 
 1. REPL loop with `.exit`
