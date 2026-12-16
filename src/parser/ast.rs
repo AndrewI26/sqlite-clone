@@ -58,7 +58,7 @@ impl std::fmt::Display for Value {
 }
 
 /// An expression, as in `WHERE age + 1 > 30 AND name != 'bob'`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Expr {
     Literal(Value),
     /// A column of the current row, by name.
@@ -148,6 +148,8 @@ impl Expr {
             Expr::Unary(UnaryOp::Neg, _) => NEG_PRECEDENCE,
             Expr::Unary(UnaryOp::Not, _) => NOT_PRECEDENCE,
             Expr::Binary(_, op, _) => op.precedence(),
+            Expr::Quantifier(op, stmt) => ATOM_PRECEDENCE,
+            // TODO: In parsing, make sure quatifiers have brackets around stmt
         }
     }
 }
