@@ -65,6 +65,7 @@ pub enum Expr {
     Column(String),
     Unary(UnaryOp, Box<Expr>),
     Binary(Box<Expr>, BinaryOp, Box<Expr>),
+    Quantifier(QuantifierOp, Box<Statement>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -90,6 +91,12 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum QuantifierOp {
+    All,
+    Any,
 }
 
 /// How tightly `NOT x` binds: looser than comparisons, so `NOT a = b` means

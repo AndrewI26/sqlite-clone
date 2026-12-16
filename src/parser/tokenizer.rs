@@ -42,6 +42,8 @@ pub enum Keyword {
     And,
     Or,
     Not,
+    All,
+    Any,
 }
 
 impl Keyword {
@@ -65,6 +67,8 @@ impl Keyword {
             "AND" => Some(Keyword::And),
             "OR" => Some(Keyword::Or),
             "NOT" => Some(Keyword::Not),
+            "ALL" => Some(Keyword::All),
+            "ANY" => Some(Keyword::Any),
             _ => None,
         }
     }
@@ -216,8 +220,8 @@ mod tests {
     fn new_keywords() {
         use Keyword::*;
         assert_eq!(
-            tokenize("where order by asc desc limit and or not").unwrap(),
-            [Where, Order, By, Asc, Desc, Limit, And, Or, Not]
+            tokenize("where order by asc desc limit and or not any all").unwrap(),
+            [Where, Order, By, Asc, Desc, Limit, And, Or, Not, Any, All]
                 .map(Token::Keyword)
                 .to_vec()
         );
