@@ -15,7 +15,7 @@
 
 use std::cmp::Ordering;
 
-use crate::parser::ast::{BinaryOp, Expr, UnaryOp, Value};
+use crate::parser::ast::{BinaryOp, Expr, QuantifierOp, UnaryOp, Value};
 
 /// Check that every column `expr` mentions is in `columns`, so a typo is
 /// reported even when the table has no rows to evaluate against.
@@ -28,7 +28,12 @@ pub fn check(expr: &Expr, columns: &[String]) -> Result<(), String> {
             check(l, columns)?;
             check(r, columns)
         }
+        Expr::Quantifier(op, _) => Err(unsupported_quantifier(*op)),
     }
+}
+
+fn unsupported_quantifier(op: QuantifierOp) -> String {
+    format!("{} subqueries are not supported yet", op.keyword())
 }
 
 /// Evaluate `expr` for one row. `row[i]` is the value of `columns[i]`.
@@ -43,6 +48,7 @@ pub fn eval(expr: &Expr, columns: &[String], row: &[Value]) -> Result<Value, Str
             n.checked_neg().map(Value::Int).ok_or_else(overflow)
         }
         Expr::Unary(UnaryOp::Not, e) => Ok(boolean(!is_true(&eval(e)?)?)),
+        Expr::Quantifier(op, _) => Err(unsupported_quantifier(*op)),
 
         Expr::Binary(l, BinaryOp::And, r) => {
             Ok(boolean(is_true(&eval(l)?)? && is_true(&eval(r)?)?))

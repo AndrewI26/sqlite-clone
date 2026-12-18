@@ -12,8 +12,9 @@
 //! ```
 //!
 //! Each may end with an optional `;`. Expressions are literals, column
-//! names, parentheses, `-x`, `NOT x`, and the binary operators listed in
-//! [`ast::BinaryOp`], with the usual SQL precedence.
+//! names, parentheses, `-x`, `NOT x`, the binary operators listed in
+//! [`ast::BinaryOp`] with the usual SQL precedence, and `ANY ( <select> )` /
+//! `ALL ( <select> )`, whose parentheses are required.
 
 pub mod ast;
 pub mod tokenizer;
@@ -23,6 +24,8 @@ use ast::{
     Value,
 };
 use tokenizer::{Keyword, Token};
+
+use crate::parser::ast::QuantifierOp;
 
 /// Parse one SQL statement.
 pub fn parse(input: &str) -> Result<Statement, String> {
@@ -215,6 +218,8 @@ impl Parser {
                 let e = self.expr_with_min(NOT_PRECEDENCE)?;
                 Ok(Expr::Unary(UnaryOp::Not, Box::new(e)))
             }
+            Some(Token::Keyword(Keyword::Any)) => self.quantifier(QuantifierOp::Any),
+            Some(Token::Keyword(Keyword::All)) => self.quantifier(QuantifierOp::All),
             other => Err(format!("expected an expression, found {other:?}")),
         }
     }
@@ -254,6 +259,13 @@ impl Parser {
             Some(t) if t == expected => Ok(()),
             other => Err(format!("expected {expected:?}, found {other:?}")),
         }
+    }
+
+    fn quantifier(&mut self, op: QuantifierOp) -> Result<Expr, String> {
+        self.expect(Token::LParen)?;
+        let stmt = self.parse_select()?;
+        self.expect(Token::RParen)?;
+        Ok(Expr::Quantifier(op, Box::new(stmt)))
     }
 }
 
@@ -384,6 +396,72 @@ mod tests {
         for bad in ["", "1 +", "(1", "1 2", "* 3", "a AND", "NOT"] {
             assert!(parse_expr(bad).is_err(), "{bad:?} should not parse");
         }
+    }
+
+    fn subquery(table: &str) -> Box<Statement> {
+        Box::new(Statement::Select {
+            columns: Columns::List(vec![*col("x")]),
+            table: table.into(),
+            filter: None,
+            order_by: vec![],
+            limit: None,
+        })
+    }
+
+    #[test]
+    fn any_and_all() {
+        assert_eq!(
+            parse_expr("a = ANY (SELECT x FROM t)").unwrap(),
+            Expr::Binary(
+                col("a"),
+                BinaryOp::Eq,
+                Box::new(Expr::Quantifier(QuantifierOp::Any, subquery("t"))),
+            )
+        );
+        assert_eq!(
+            parse_expr("a > all(select x from t)").unwrap(),
+            Expr::Binary(
+                col("a"),
+                BinaryOp::Gt,
+                Box::new(Expr::Quantifier(QuantifierOp::All, subquery("t"))),
+            )
+        );
+    }
+
+    #[test]
+    fn any_and_all_bind_as_atoms() {
+        // The parentheses close the subquery, so operators after them apply
+        // to the whole comparison, not to the subquery.
+        assert_eq!(
+            reprint("a = ANY (SELECT x FROM t) AND b = 1"),
+            "a = ANY (SELECT x FROM t) AND b = 1"
+        );
+        assert_eq!(
+            reprint("NOT a < ALL (SELECT x FROM t WHERE x > 0 ORDER BY x DESC LIMIT 3)"),
+            "NOT a < ALL (SELECT x FROM t WHERE x > 0 ORDER BY x DESC LIMIT 3)"
+        );
+        assert_eq!(
+            reprint("a = ANY (SELECT * FROM t WHERE b = ALL (SELECT x FROM u))"),
+            "a = ANY (SELECT * FROM t WHERE b = ALL (SELECT x FROM u))"
+        );
+    }
+
+    #[test]
+    fn any_and_all_need_parentheses() {
+        for bad in [
+            "a = ANY SELECT x FROM t",
+            "a = ALL SELECT x FROM t",
+            "a = ANY (SELECT x FROM t",
+            "a = ALL SELECT x FROM t)",
+            "a = ANY ()",
+            "a = ANY",
+            "a = ANY (1)",
+            "a = ANY (INSERT INTO t VALUES (1))",
+            "a = ANY (SELECT x FROM t;)",
+        ] {
+            assert!(parse_expr(bad).is_err(), "{bad:?} should not parse");
+        }
+        assert!(parse("SELECT * FROM t WHERE a = ANY SELECT x FROM u").is_err());
     }
 
     #[test]

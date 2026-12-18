@@ -99,6 +99,15 @@ pub enum QuantifierOp {
     Any,
 }
 
+impl QuantifierOp {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            QuantifierOp::All => "ALL",
+            QuantifierOp::Any => "ANY",
+        }
+    }
+}
+
 /// How tightly `NOT x` binds: looser than comparisons, so `NOT a = b` means
 /// `NOT (a = b)`, but tighter than `AND`.
 pub const NOT_PRECEDENCE: u8 = 3;
@@ -148,8 +157,8 @@ impl Expr {
             Expr::Unary(UnaryOp::Neg, _) => NEG_PRECEDENCE,
             Expr::Unary(UnaryOp::Not, _) => NOT_PRECEDENCE,
             Expr::Binary(_, op, _) => op.precedence(),
-            Expr::Quantifier(op, stmt) => ATOM_PRECEDENCE,
-            // TODO: In parsing, make sure quatifiers have brackets around stmt
+            // Always printed with its parentheses, so it never needs more.
+            Expr::Quantifier(_, _) => ATOM_PRECEDENCE,
         }
     }
 }
@@ -186,6 +195,75 @@ impl std::fmt::Display for Expr {
                 sub(f, l, op.precedence())?;
                 write!(f, " {} ", op.symbol())?;
                 sub(f, r, op.precedence() + 1)
+            }
+            Expr::Quantifier(op, stmt) => write!(f, "{} ({stmt})", op.keyword()),
+        }
+    }
+}
+
+/// Prints SQL that parses back to the same statement (without the `;`).
+impl std::fmt::Display for Statement {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        fn list<T>(
+            f: &mut std::fmt::Formatter,
+            items: &[T],
+            mut each: impl FnMut(&mut std::fmt::Formatter, &T) -> std::fmt::Result,
+        ) -> std::fmt::Result {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                each(f, item)?;
+            }
+            Ok(())
+        }
+        match self {
+            Statement::Create { table, columns } => {
+                write!(f, "CREATE TABLE {table} (")?;
+                list(f, columns, |f, (name, ty)| {
+                    let ty = match ty {
+                        Type::Integer => "INTEGER",
+                        Type::Text => "TEXT",
+                    };
+                    write!(f, "{name} {ty}")
+                })?;
+                write!(f, ")")
+            }
+            Statement::Insert { table, values } => {
+                write!(f, "INSERT INTO {table} VALUES (")?;
+                list(f, values, |f, v| write!(f, "{}", Expr::Literal(v.clone())))?;
+                write!(f, ")")
+            }
+            Statement::Select {
+                columns,
+                table,
+                filter,
+                order_by,
+                limit,
+            } => {
+                write!(f, "SELECT ")?;
+                match columns {
+                    Columns::All => write!(f, "*")?,
+                    Columns::List(exprs) => list(f, exprs, |f, e| write!(f, "{e}"))?,
+                }
+                write!(f, " FROM {table}")?;
+                if let Some(filter) = filter {
+                    write!(f, " WHERE {filter}")?;
+                }
+                if !order_by.is_empty() {
+                    write!(f, " ORDER BY ")?;
+                    list(f, order_by, |f, o| {
+                        write!(f, "{}", o.expr)?;
+                        if o.descending {
+                            write!(f, " DESC")?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                if let Some(limit) = limit {
+                    write!(f, " LIMIT {limit}")?;
+                }
+                Ok(())
             }
         }
     }
